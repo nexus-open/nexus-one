@@ -43,8 +43,10 @@ semantics of this NimBLE-Arduino version; whitelist is append-only here (no
 
 ## F2 — HIGH — moduleId range validation
 
-**Fix:** `case 0x02` refuses IDs `> MODULE_ID_MAX (8)`; `MODULE_DRAW_W` extended to
-9 entries (0..8) with the v2.0 draws: keyboard 0.5, neural 2.0, satellite 3.0 W.
+**Fix:** `case 0x02` refuses IDs `> MODULE_ID_MAX (9)`; `MODULE_DRAW_W` extended to
+10 entries (0..9) with the v2.0 draws: keyboard 0.5, neural 2.0, satellite 3.0 W,
+plus projector 6.4 W (ID 9, added 2026-10-21; this section corrected 2026-12-09 —
+it still read 0..8 after the projector fold-in).
 A changed ID requested while the bay is ON drops the rail to OFF first so
 `bayTick()` re-runs the F4 identify before the thermal law prices the new ID.
 
@@ -99,7 +101,7 @@ gate). **NOT-VERIFIED on target:** the entire bay sequence (no rev-2 board, no A
 characterization). **Known marginality (measured):** the 47k/68k nominals sit only
 ~2.7% from their thresholds — the tightest window of the table. A ±2% combined
 error budget (1% resistors + calibrated ADC) holds (tested); ±5% ADC error would
-misidentify 6↔7↔8. Requires hardware ADC characterization before the F4 claim ships.
+misidentify 6↔7↔8↔9 (recomputed over the full 0..9 table 2026-12-09). Requires hardware ADC characterization before the F4 claim ships.
 
 ## F5 — MEDIUM — CCCD / notify hardening
 
