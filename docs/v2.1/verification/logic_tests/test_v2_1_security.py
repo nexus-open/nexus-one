@@ -273,5 +273,35 @@ r = c.command(bytes([2, 4, 1]), 32000)  # cooldown passed, still folded -> over
 check("(h9) U-6: power-off toggle does not bypass the re-arm gate",
       r == "refused-shed-projected-over" and not c.module_power and c.shed_latched)
 
+# (i) F5+F7 conn-handle binding (2026-12-14 morning build): the global
+# host flags describe ONE connection. Before this fix, a rejected second
+# peer's onDisconnect cleared the legitimate host's flags (reopening the
+# F7 slot while the host was still connected), and a foreign
+# onAuthenticationComplete could lend bonded+encrypted state to an
+# unbonded session, passing the notifySafe gate.
+c = Controller()
+c.on_connect(True, True, 0, handle=10)                    # bonded host A
+r = c.on_connect(False, False, 1000, handle=11)           # second peer B
+check("(i1) F7: second connection rejected while host connected",
+      r == "rejected-slot-busy")
+c.on_disconnect(handle=11)                                # B's disconnect fires
+check("(i2) F5+F7: rejected peer disconnect does not clear host flags",
+      c.connected and c.bonded and c.encrypted and c.notify_gate())
+r = c.on_connect(False, False, 2000, handle=12)           # third peer C
+check("(i3) F7: slot stays busy after rejected peer disconnects",
+      r == "rejected-slot-busy" and c.host_handle == 10)
+c.on_disconnect(handle=10)                                # host A leaves
+check("(i4) F5+F7: host disconnect clears flags and frees the slot",
+      not c.connected and not c.bonded and c.host_handle is None
+      and c.on_connect(False, False, 3000, handle=12) == "ok")
+c = Controller()
+c.on_connect(False, False, 0, handle=20)                  # unbonded session
+c.on_auth_complete(True, True, 1000, handle=21)           # foreign auth event
+check("(i5) F5: foreign auth-complete cannot lend bonded state (gate shut)",
+      not c.bonded and not c.encrypted and not c.notify_gate())
+c.on_auth_complete(True, True, 2000, handle=20)           # own pairing completes
+check("(i6) F5: host's own auth-complete opens the notify gate",
+      c.bonded and c.encrypted and c.notify_gate() and c.last_hb == 2000)
+
 print(f"\n{passed} passed, {failed} failed")
 raise SystemExit(1 if failed else 0)

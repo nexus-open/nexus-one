@@ -47,6 +47,7 @@ class Controller:
         self.shed_latched = False; self.shed_module_id = 0; self.shed_at_ms = 0
         self.now_ms = 0
         self.bonded = False; self.encrypted = False; self.connected = False
+        self.host_handle = None   # conn handle the flags describe (F5+F7)
         self.last_hb = 0; self.zero_offset = 0.0
         # debounced detents: 3 consecutive agreeing reads; start closed
         self._det_last = None; self._det_agree = 0; self.detents = 0b010
@@ -198,23 +199,33 @@ class Controller:
         return self.bay_state == "ON"
 
     # ---- BLE connection / pairing window (F1/F3/F7) ----
-    def on_connect(self, bonded, encrypted, now_ms):
+    def on_connect(self, bonded, encrypted, now_ms, handle=1):
         if self.connected:
             return "rejected-slot-busy"   # F7: single connection
         self.connected = True
+        self.host_handle = handle
         self.bonded, self.encrypted = bonded, encrypted
         if bonded and encrypted:          # F3: only authenticated refresh
             self.last_hb = now_ms
         return "ok"
 
-    def on_auth_complete(self, bonded, encrypted, now_ms):
+    def on_auth_complete(self, bonded, encrypted, now_ms, handle=1):
+        if not self.connected or handle != self.host_handle:
+            return                        # foreign peer: flags unchanged
         self.bonded, self.encrypted = bonded, encrypted
         if bonded and encrypted:          # F3
             self.last_hb = now_ms
 
-    def on_disconnect(self):
+    def on_disconnect(self, handle=1):
+        if not self.connected or handle != self.host_handle:
+            return                        # rejected peer: host session stands
         self.connected = False; self.bonded = False; self.encrypted = False
+        self.host_handle = None
         self.adv_mode = "bonded-only"
+
+    def notify_gate(self):
+        """F5: telemetry only to the bonded+encrypted host connection."""
+        return self.connected and self.bonded and self.encrypted
 
     def pair_button(self, held_ms, now_ms):
         """2 s debounced hold opens a 60 s window; call tick() to age it."""

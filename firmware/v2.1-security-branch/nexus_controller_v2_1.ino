@@ -8,7 +8,7 @@
  * DESIGN_v2_0/security/SECURITY_REVIEW_v2_0.md:
  *   F1 pairing window (2 s hold -> 60 s open advertising; bonded-only otherwise)
  *   F7 single connection (folded into F1)
- *   F2 moduleId range validation 0..8 (v2.0 module table)
+ *   F2 moduleId range validation 0..9 (v2.0 module table + v2.1 projector)
  *   F3 heartbeat watchdog refresh only from authenticated sources
  *   F4 bay identify-before-power contract (spine side)
  *   F5 CCCD/notify hardening (app-layer; see long note — HW validation required)
@@ -34,13 +34,13 @@ static const float BUDGET_FOLDED_BATTMOD_W = 1.5f;  // v0.7 derate
 static const float BUDGET_OPEN_W   = 3.0f;    // v0.6 thermal law
 static const float OPEN_THRESHOLD_DEG = 198.0f; // >=90% deployment = "open"
 static const uint32_t HEARTBEAT_TIMEOUT_MS = 30000;  // protocol: bay off after 30 s
-// [v2.1/F2] extended to 0..8 (v2.0 module IDs); index = moduleId.
+// [v2.1/F2] extended to 0..9 (v2.0 module IDs + v2.1 MOD_PROJECTOR); index = moduleId.
 // 0 none, 1 battery (adds capacity), 2 camera, 3 storage, 4 sensor,
-// 5 cooling, 6 keyboard, 7 neural, 8 satellite.
-static const float MODULE_DRAW_W[9] = {
-  0.0f, 0.0f, 2.5f, 1.2f, 0.3f, 0.6f, 0.5f, 2.0f, 3.0f
+// 5 cooling, 6 keyboard, 7 neural, 8 satellite, 9 projector (AirScreen).
+static const float MODULE_DRAW_W[10] = {
+  0.0f, 0.0f, 2.5f, 1.2f, 0.3f, 0.6f, 0.5f, 2.0f, 3.0f, 6.4f
 };
-static const uint8_t MODULE_ID_MAX = 8;
+static const uint8_t MODULE_ID_MAX = 9;
 
 // ---------- Pairing window (F1) ----------
 static const uint32_t PAIR_HOLD_MS   = 2000;   // debounced hold to open the window
@@ -60,7 +60,7 @@ static const uint8_t BAY_REG_TX_PERMIT = 0x20;  // satellite TX gate register
 enum BayState : uint8_t { BAY_OFF = 0, BAY_BOOT = 1, BAY_ON = 2, BAY_FAULT = 3 };
 BayState bayState = BAY_OFF;
 uint8_t bayIdentifiedId = 0;     // ID proven by divider+I2C cross-check
-uint8_t bayRequestedId = 0;      // BLE-requested moduleId (validated 0..8)
+uint8_t bayRequestedId = 0;      // BLE-requested moduleId (validated 0..9)
 bool bayPowerRequested = false;  // BLE SetModulePower(true), pending identify
 bool bayTxPermitted = false;     // reg 0x20 state (satellite TX gate)
 bool bayUsbEnumAllowed = false;  // F4: USB-host enumeration gate
@@ -87,13 +87,27 @@ static const char* CH_INFO   = "4e455855-0020" UUID_BASE_SUFFIX;
 NimBLECharacteristic *chAngle, *chDetent, *chBatt, *chBay, *chTherm;
 NimBLEServer* bleServer = nullptr;
 bool hostConnected = false, hostBonded = false, hostEncrypted = false;
+// [2026-12-14/F5+F7] The flags above describe ONE connection: the host.
+// They are bound to its conn handle so callbacks from any other peer
+// (e.g. a second connection rejected under F7, whose disconnect still
+// fires) can neither clear the host's state nor lend it their security
+// state. 0xFFFF = BLE_HS_CONN_HANDLE_NONE (no host).
+static const uint16_t NO_CONN_HANDLE = 0xFFFF;
+uint16_t hostConnHandle = NO_CONN_HANDLE;
 uint32_t lastHeartbeatMs = 0;
 std::vector<NimBLEAddress> bondedPeers;  // peers bonded via the pairing window
 
 // ---------- Device state ----------
 float drumDeg = 0, lastNotifiedDeg = -10;
 uint8_t moduleId = 0; bool modulePower = false, panelOn = true;
-uint8_t brightnessCapPct = 100, budgetState = 0;  // 0 ok, 1 dim, 2 pause-module
+uint8_t brightnessCapPct = 100, budgetState = 0;  // 0 ok, 1 dim, 2 shed-module
+// [v2.1/U-6] module-shed recovery policy (see firmware/module_shed_policy_u6.md):
+// a stage-2 cut latches; the host must re-arm explicitly, and only after a
+// 30 s cooldown AND a projected draw <= budget - 0.25 W. The latch is NOT a
+// bay fault (bayFaultCode stays 0); it gates the request, never the F4 identify.
+bool shedLatched = false;
+uint8_t shedModuleId = 0;
+uint32_t shedAtMs = 0;
 float angleZeroOffset = 0;
 
 // ---------- Sensors ----------
@@ -140,6 +154,11 @@ float estimateDrawW() {
   return disp + 0.35f + mod;
 }
 void enforceThermal() {
+  // [v2.1/U-6] while a shed is latched, state 2 persists even though the
+  // draw without the module is back inside budget — the host must not read
+  // "shed, waiting for re-arm" as "OK". The latch clears only via the
+  // re-arm gate in setModulePower(true) or a different-module request.
+  if (shedLatched) { budgetState = 2; return; }
   bool open = drumDeg >= OPEN_THRESHOLD_DEG;
   float budget = open ? BUDGET_OPEN_W
                       : (moduleId == 1 ? BUDGET_FOLDED_BATTMOD_W : BUDGET_FOLDED_W);
@@ -147,6 +166,9 @@ void enforceThermal() {
   if (draw <= budget) { budgetState = 0; return; }
   budgetState = 1;                                  // ask OS to dim
   if (draw > budget + 0.5f && modulePower && moduleId != 1) {
+    // [v2.1/U-6] record the latch BEFORE cutting: setModulePower(false)
+    // must not clear it (only a passing re-arm or a different module does).
+    shedLatched = true; shedModuleId = moduleId; shedAtMs = millis();
     setModulePower(false);                          // refuse: cut the module
     budgetState = 2;
   }
@@ -154,11 +176,18 @@ void enforceThermal() {
 
 // ---------- Bay trust contract (F4, spine side) ----------
 // Expected 12-bit ADC codes (3V3 ref, 10k pull-up): code = 4095 * R/(10k+R)
-//   1k:372  2k2:738  4k7:1310  10k:2047  22k:2814  33k:3143  47k:3376  68k:3570  open:4095
+//   1k:372  2k2:738  4k7:1310  10k:2047  22k:2814  33k:3143  47k:3376  68k:3570
+//   150k:3839  open:4095
 // Thresholds sit at the midpoints between adjacent nominals, so 1% coding
 // resistors plus ADC error stay well inside their windows.
+// [v2.1] MOD_PROJECTOR=9 assigned 150k (E12, free): code 3839 sits between
+// 68k (3570) and open (4095); thresholds (3570+3839)/2=3704.5->3704 and
+// (3839+4095)/2=3967. Tightest window of the new band is 3.33% — it does NOT
+// tighten the table's existing worst (2.72% at 47k/68k) and clears the 2.5%
+// design budget and the +/-2% combined-error test.
 uint8_t bayDividerId(int raw) {
-  if (raw > 3832) return 0;    // open — no module docked
+  if (raw > 3967) return 0;    // open — no module docked
+  if (raw > 3704) return 9;    // 150k projector (AirScreen)  [v2.1]
   if (raw > 3473) return 8;    // 68k  satellite
   if (raw > 3259) return 7;    // 47k  neural
   if (raw > 2978) return 6;    // 33k  keyboard
@@ -249,6 +278,28 @@ bool usbHostMayEnumerate() { return bayState == BAY_ON && bayUsbEnumAllowed; }
 
 // ---------- Actuators ----------
 void setModulePower(bool on) {
+  // [v2.1/U-6] re-arm gate: a shed module re-powers ONLY on an explicit
+  // host request that passes cooldown + projected-draw checks. A failed
+  // gate leaves the rail off (bayPowerRequested stays false) and the latch
+  // set, so the host must change the conditions and retry. A request for a
+  // different module id is a fresh evaluation, not a re-arm.
+  if (on && shedLatched) {
+    if (moduleId != shedModuleId) {
+      shedLatched = false;                          // different module: fresh start
+    } else {
+      bool open = drumDeg >= OPEN_THRESHOLD_DEG;
+      float budget = open ? BUDGET_OPEN_W
+                          : (moduleId == 1 ? BUDGET_FOLDED_BATTMOD_W : BUDGET_FOLDED_W);
+      float disp = panelOn ? (0.6f + 2.0f * (drumDeg / DRUM_MAX_DEG)) * (brightnessCapPct / 100.0f) : 0.0f;
+      float projected = disp + 0.35f + MODULE_DRAW_W[moduleId];
+      if (millis() - shedAtMs < 30000 || projected > budget - 0.25f) {
+        budgetState = 2;                            // refuse: latch persists
+        notifyBay();
+        return;
+      }
+      shedLatched = false;                          // gate passed: re-arm proceeds
+    }
+  }
   bayPowerRequested = on;
   if (!on) {   // cut is immediate; a later power-on re-runs identify
     digitalWrite(PIN_BAY_EN, LOW);
@@ -270,8 +321,11 @@ void notifyBay() {
 }
 // [v2.1/F5] notifications are only ever sent on a bonded+encrypted link, so an
 // unbonded client that manages to subscribe to a CCCD receives nothing.
+// [2026-12-14] Targeted at the host conn handle, not broadcast: even if a
+// second peer somehow held a CCCD subscription, telemetry goes only to the
+// bonded host connection the flags describe.
 bool notifyLinkSecure() { return hostConnected && hostBonded && hostEncrypted; }
-void notifySafe(NimBLECharacteristic* ch) { if (ch && notifyLinkSecure()) ch->notify(); }
+void notifySafe(NimBLECharacteristic* ch) { if (ch && notifyLinkSecure()) ch->notify(hostConnHandle); }
 
 // ---------- Pairing window (F1) ----------
 // NOTE on PIN_PAIR_BTN = GPIO0 (ESP32-S3 BOOT strapping pin): holding it
@@ -333,7 +387,7 @@ struct CmdCallbacks : NimBLECharacteristicCallbacks {
     switch ((uint8_t)v[0]) {
       case 0x00: lastHeartbeatMs = millis(); break;
       case 0x01: if (v.size() > 1) { panelOn = v[1] != 0; digitalWrite(PIN_PANEL_EN, panelOn); } break;
-      // [v2.1/F2] refuse module IDs outside the known table (0..8).
+      // [v2.1/F2] refuse module IDs outside the known table (0..9).
       case 0x02: if (v.size() > 2) {
                    uint8_t id = v[1];
                    if (id > MODULE_ID_MAX) break;
@@ -361,6 +415,7 @@ struct ServerCb : NimBLEServerCallbacks {
   void onConnect(NimBLEServer* s, NimBLEConnInfo& info) override {
     if (hostConnected) { s->disconnect(info); return; }  // F7: single connection
     hostConnected = true;
+    hostConnHandle = info.getConnHandle();
     hostBonded = info.isBonded();
     hostEncrypted = info.isEncrypted();
     // [v2.1/F3] the watchdog refreshes ONLY from a bonded+encrypted
@@ -370,14 +425,21 @@ struct ServerCb : NimBLEServerCallbacks {
     if (hostBonded) recordBondedPeer(info.getAddress());
   }
   void onAuthenticationComplete(NimBLEConnInfo& info) override {
+    if (!hostConnected || info.getConnHandle() != hostConnHandle) return;
     hostBonded = info.isBonded();
     hostEncrypted = info.isEncrypted();
     if (hostBonded && hostEncrypted) lastHeartbeatMs = millis();  // F3
     if (hostBonded) recordBondedPeer(info.getAddress());
   }
-  void onDisconnect(NimBLEServer*, NimBLEConnInfo&, int) override {
+  void onDisconnect(NimBLEServer*, NimBLEConnInfo& info, int) override {
+    // Only the host's own disconnect ends the host session. A rejected
+    // second peer disconnecting must not clear the host's flags (that
+    // would reopen the F7 slot while the host is still connected and
+    // starve its notifications / trip the heartbeat watchdog).
+    if (!hostConnected || info.getConnHandle() != hostConnHandle) return;
     hostConnected = false; hostBonded = false; hostEncrypted = false;
-    advertiseBondedOnly();   // any disconnect -> back to bonded-only
+    hostConnHandle = NO_CONN_HANDLE;
+    advertiseBondedOnly();   // host disconnect -> back to bonded-only
   }
 };
 

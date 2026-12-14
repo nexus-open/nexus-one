@@ -141,18 +141,18 @@ g2: 2/3 agreeing glitch keeps the old stable value; A12 baseline: refused unless
 ## Build & test record
 
 - **Compile:** `arduino-cli compile --fqbn esp32:esp32:esp32s3`
-  → `Sketch uses 582877 bytes (44%) of program storage space` ·
+  → `Sketch uses 582933 bytes (44%) of program storage space` ·
   `Global variables use 34404 bytes (10%) of dynamic memory` · **zero warnings/errors**
-  (stdout: `verification/compile_v2_1_u6.txt`; esp32 core 3.3.12, NimBLE-Arduino 2.5.1,
+  (stdout: `verification/compile_v2_1_conn_handle.txt`, 2026-12-14; esp32 core 3.3.12, NimBLE-Arduino 2.5.1,
   core+built-in libraries only — nothing installed from downloads.arduino.cc).
 - **Baseline:** `test_firmware_logic.py` (v1.3 file, copied unmodified): **12/12**.
 - **v2.1 suite** (`test_v2_1_security.py` vs `controller_model_v2_1.py`, 1:1 mirror of the .ino):
-  **56/56** — A01–A12 baseline-equivalent (12) · (a) ADC mapping (6: +a5 projector ID-9 margin) · (b) bay contract (9) ·
-  (c) watchdog gating (5) · (d) moduleId validation (4: +d4 honest-dock) · (e) TX-permit (4) ·
-  (f) pairing window (5) · (g) F13 (2) · (h) U-6 module-shed recovery policy (9: shed latches,
-  not a bay fault, state 2 while latched, cooldown + projected-draw re-arm gate, different-module
-  clears the latch, power-toggle does not bypass). Full stdout: `verification/logic_tests_v2_1.txt`.
-  (47/47 was true before the 2026-10-27 U-6 close-out added group (h).)
+  **62/62** — A01–A12 baseline-equivalent (12) · (a) ADC mapping (6, incl. a5 projector ID-9 150k margin) ·
+  (b) bay contract (9) · (c) watchdog gating (5) · (d) moduleId validation (4, incl. d4 projector honest-dock) ·
+  (e) TX-permit (4) · (f) pairing window (5) · (g) F13 (2) · (h) U-6 module-shed recovery policy (9) ·
+  (i) F5+F7 conn-handle binding (6, 2026-12-14: rejected-peer disconnect / foreign auth-complete interleavings).
+  Full stdout: `verification/logic_tests_v2_1.txt`
+  (refreshed 2026-12-14 — group (i) covers the conn-handle binding; see `firmware/f5_conn_handle_binding.md`).
 - **Test-caught bugs during this workstream (fixed, all green now):**
   1. `bayIdentify()` left `bayState = BAY_BOOT` on success with nothing advancing it
      to `BAY_ON` — the rail would never have reached full power. Fixed in `bayTick()`.

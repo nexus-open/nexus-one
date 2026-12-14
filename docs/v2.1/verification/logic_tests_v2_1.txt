@@ -55,5 +55,11 @@ PASS (h6) U-6: re-arm succeeds after cooldown + open pose + dim (latch clears)
 PASS (h7) U-6: re-armed module inside budget reports state 0
 PASS (h8) U-6: different-module request clears the latch and powers on
 PASS (h9) U-6: power-off toggle does not bypass the re-arm gate
+PASS (i1) F7: second connection rejected while host connected
+PASS (i2) F5+F7: rejected peer disconnect does not clear host flags
+PASS (i3) F7: slot stays busy after rejected peer disconnects
+PASS (i4) F5+F7: host disconnect clears flags and frees the slot
+PASS (i5) F5: foreign auth-complete cannot lend bonded state (gate shut)
+PASS (i6) F5: host's own auth-complete opens the notify gate
 
-56 passed, 0 failed
+62 passed, 0 failed
